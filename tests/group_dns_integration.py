@@ -220,6 +220,8 @@ h.main()
             runtime.write_text("@" + pattern.encode().hex() + " 127.0.0.63 !\n\n{}")
             probe_script = """
 import importlib.util,sys
+from pathlib import Path
+sys.path.insert(0,str(Path(sys.argv[1]).parent))
 s=importlib.util.spec_from_file_location('benchmark',sys.argv[1]);b=importlib.util.module_from_spec(s);s.loader.exec_module(b)
 b.BINARY=sys.argv[2]
 r=b.measure('127.0.0.60',['sub-1.route.test'])
