@@ -2,8 +2,8 @@
 set -euo pipefail
 umask 077
 
-archive_url='https://codeload.github.com/zwgwl258/sniproxy/tar.gz/e7b7759995fe119a89f22aceb6f7ad6700eb1d47'
-archive_sha256='0f775d92d4a13c30891b5417645223eef02e326f953f5a4bb26eeb7c896e8c4c'
+archive_url='https://codeload.github.com/zwgwl258/sniproxy/tar.gz/6b6d8c2adf14ad561ee8f204b88c316560ead9fd'
+archive_sha256='4b5229716f7a0045b5a5610da5ce9aed55457b25e667d760e8a37db16790c953'
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
