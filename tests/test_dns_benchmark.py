@@ -97,6 +97,7 @@ resolver {
                 patch.object(benchmark, "proxy_probe", return_value=(25, 200)) as probe:
             process.return_value.__enter__.return_value.poll.return_value = None
             result = benchmark.measure("192.0.2.1", domains)
+        self.assertEqual(process.call_args.kwargs["env"]["SNIPROXY_DNS_PROBE"], "1")
         self.assertEqual(result, {"dns": [10, None, 10],
                                   "proxy": [25, None, 25],
                                   "status": [200, 0, 200],

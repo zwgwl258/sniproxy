@@ -1,6 +1,7 @@
 """Measure fallback resolvers through a separate loopback-only SNIProxy."""
 import ipaddress
 import json
+import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
@@ -90,6 +91,7 @@ def measure(server, domains):
                           f"listener 127.0.0.1:{port} {{\n    proto tls\n}}\n"
                           f"table {{\n{table}}}\n", encoding="ascii")
         with subprocess.Popen([BINARY, "-f", "-c", str(config)],
+                              env=dict(os.environ, SNIPROXY_DNS_PROBE="1"),
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
             try:
                 for _ in range(30):

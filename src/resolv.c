@@ -548,6 +548,9 @@ benchmark_preference(const char *hostname, const char *pattern, int *strict) {
 
 static const struct DnsProbe *
 preferred_fallback(const char *hostname, const char *pattern, int *strict) {
+    /* An isolated probe must test its own candidate, never production routes. */
+    if (getenv("SNIPROXY_DNS_PROBE"))
+        return NULL;
     const struct DnsProbe *best = benchmark_preference(hostname, pattern, strict);
     if (best != NULL || fallback_resolver == NULL)
         return best;

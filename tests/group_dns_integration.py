@@ -213,6 +213,22 @@ h.main()
                     print("PASS: assigned group DNS works without any global fallback")
                 finally:
                     proxy.terminate(); proxy.wait(timeout=5)
+            # A candidate probe can have the same exact regex as production.
+            # Production's dead primary must not override that probe's own DNS.
+            primary.answer = None
+            pattern = "^sub-1[.]route[.]test$"
+            runtime.write_text("@" + pattern.encode().hex() + " 127.0.0.63 !\n\n{}")
+            probe_script = """
+import importlib.util,sys
+s=importlib.util.spec_from_file_location('benchmark',sys.argv[1]);b=importlib.util.module_from_spec(s);s.loader.exec_module(b)
+b.BINARY=sys.argv[2]
+r=b.measure('127.0.0.60',['sub-1.route.test'])
+assert r['addresses']==[['127.0.0.11']] and r['proxy'][0] is not None,r
+print('PASS: candidate probe ignores an overlapping production route and tests its own DNS')
+"""
+            subprocess.run([sys.executable, "-B", "-c", probe_script,
+                            str(Path(__file__).resolve().parents[1] / "deploy/dns-benchmark.py"),
+                            binary], env=env, check=True, timeout=20)
         finally:
             runtime.unlink(missing_ok=True)
             primary.socket.close(); fallback.socket.close()

@@ -1,5 +1,5 @@
 [Unit]
-Description=SNIProxy with client DNS routing
+Description=SNIProxy with rule-group DNS routing
 After=network.target
 
 [Service]
