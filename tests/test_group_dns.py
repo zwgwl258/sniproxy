@@ -71,6 +71,8 @@ resolver {
 """
         self.assertEqual(panel.remove_legacy_client_dns(CONFIG + legacy), CONFIG)
         self.assertEqual(panel.remove_legacy_client_dns(CONFIG), CONFIG)
+        self.assertEqual(panel.remove_legacy_client_dns((CONFIG + legacy).replace("\n", "\r\n")),
+                         CONFIG.replace("\n", "\r\n"))
 
     def test_complex_rules_generate_exact_native_routes(self):
         group = panel.rule_groups(CONFIG)[0]

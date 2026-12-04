@@ -227,12 +227,16 @@ def main():
             for key, task in list(pending.items()):
                 future, incumbent, old_config, old_settings = task
                 if future.done():
-                    result, switched = future.result()
+                    del pending[key]
+                    try:
+                        result, switched = future.result()
+                    except (OSError, ValueError, subprocess.SubprocessError) as error:
+                        print(f"DNS group verification: {error}", flush=True)
+                        continue
                     if (config == old_config and settings == old_settings and
                             groups.get(key, {}).get("preferred") == incumbent):
                         groups[key] = result
                         changed |= switched
-                    del pending[key]
             with lock:
                 while events and events[0][0] < started - 60:
                     events.popleft()
@@ -292,10 +296,11 @@ def main():
             for _, key, stats, failing in sorted(candidates)[:max(0, 2 - len(pending))]:
                 attempts[key] = now
                 candidate = json.loads(json.dumps(valid[key]))
+                incumbent = candidate["preferred"]
                 def verify(key=key, candidate=candidate, stats=stats, failing=failing, servers=servers, now=now):
                     switched = policy.maintain(key, candidate, stats, failing, servers, now)
                     return candidate, switched
-                pending[key] = (verifier.submit(verify), candidate["preferred"], config, settings.copy())
+                pending[key] = (verifier.submit(verify), incumbent, config, settings.copy())
             if CONFIG.read_text(encoding="utf-8") == config and load_group_dns() == settings:
                 changed |= (set(valid) != set(groups) or any(
                     (g.get("preferred"), g.get("primary")) !=

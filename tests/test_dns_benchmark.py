@@ -41,6 +41,7 @@ resolver {
                     patch.object(benchmark, "atomic_write", side_effect=lambda path, data, **kw: path.write_bytes(data)):
                 benchmark.main()
             result = json.loads(report.read_text().rsplit("\n", 1)[1])
+            self.assertTrue(report.read_text().startswith("\n"), "Benchmark must never publish active routes")
             group = result["groups"]["example.com,example.org"]
             self.assertEqual(group["preferred"], "192.0.2.1")
             self.assertEqual(group["standby"], ["192.0.2.2"])

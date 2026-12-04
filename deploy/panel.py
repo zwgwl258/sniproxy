@@ -534,7 +534,7 @@ def set_group_dns(config, revision, identity, value):
 
 
 def remove_legacy_client_dns(config):
-    pattern = r"(?m)^[ \t]*resolver[ \t]*\{[^\n]*\n[\s\S]*?^[ \t]*\}[ \t]*(?:#[^\n]*)?$\n?"
+    pattern = r"(?m)^[ \t]*resolver[ \t]*\{[^\n]*\n[\s\S]*?^[ \t]*\}[ \t]*(?:#[^\r\n]*)?\r?$\n?"
     def keep(match):
         client = re.search(r"(?m)^[ \t]*client[ \t]+([^\s#;]+)", match[0])
         return "" if client and client[1] != "fallback" else match[0]
@@ -544,7 +544,7 @@ def remove_legacy_client_dns(config):
 def group_dns_forms(config):
     settings = load_group_dns()
     try:
-        live = json.loads(Path("/run/sniproxy-dns-runtime").read_text().rsplit("\n", 1)[1])
+        live = json.loads(Path("/run/sniproxy-dns-runtime").read_text(encoding="utf-8").rsplit("\n", 1)[1])
     except (OSError, ValueError, IndexError):
         live = {}
     options, rows = [], []
@@ -670,9 +670,9 @@ def dns_health_status():
         primary = "暂无选中节点"
     failed = [f"{html.escape(server)}（{html.escape(source if source != 'fallback' else '兜底')}）"
               for (source, server), latency in readings.items() if latency < 0]
-    return (f"<p><strong>DNS 探测最快节点：</strong>{primary}</p>"
+    return (f"<p><strong>全局兜底 DNS 探测参考：</strong>{primary}</p>"
             f"<p><strong>不可用 DNS：</strong>{'、'.join(failed) or '已探测节点中无故障'}</p>"
-            "<small>每 5 分钟复测，刷新页面查看最近结果。</small>")
+            "<small>每 5 分钟复测。仅供兜底参考，不会替换健康的指定 DNS；实际使用以规则组状态为准。</small>")
 
 
 
@@ -694,18 +694,19 @@ def dns_benchmark_status():
         return "<p>逐域名测速结果已过期，暂按 DNS 探测结果选优。</p>"
     if not report.get("by_domain") and not (runtime_active and runtime.get("groups")):
         return "<p>逐域名测速未运行：需要可识别的已配置域名和兜底 DNS。</p>"
-    groups = report.get("groups", {}) or (runtime.get("groups", {}) if runtime_active else {})
+    groups = ({key: report.get("groups", {}).get(key, {}) for key in runtime.get("groups", {})}
+              if runtime_active else report.get("groups", {}))
     overview = ""
     if groups:
         group_rows = []
         for index, (key, group) in enumerate(groups.items(), 1):
-            members = key.split(",")
-            name = html.escape(members[0])
+            live_group = runtime.get("groups", {}).get(key, {}) if runtime_active else {}
+            members = group.get("members", live_group.get("members", key.split(",")))
+            name = html.escape(live_group.get("label") or group.get("label") or key.split(",")[0])
             preferred = html.escape(group.get("preferred") or "暂无")
             coverage = group.get("coverage")
             result = f"{coverage}/{len(members)}" if coverage is not None else "—"
             reason = html.escape(group.get("reason", "旧报告，等待复测"))
-            live_group = runtime.get("groups", {}).get(key, {}) if runtime_active else {}
             if live_group:
                 preferred = html.escape(live_group.get("preferred") or "暂无")
                 live = live_group.get("live", {})
@@ -729,12 +730,13 @@ def dns_benchmark_status():
             group_rows.append(f"<tr><td>{index}. {name}</td><td>{result}</td>"
                               f"<td>{preferred}</td><td>{reason}</td></tr>")
         monitor = "运行中：约 15 秒检查，稳定优先，故障整组切换不重启" if runtime_active else "未收到有效心跳（实时熔断未生效）"
-        overview = (f"<p><strong>已测速 DNS 分组：{len(groups)} 组</strong>（每 30 分钟）</p>"
+        overview = (f"<p><strong>DNS 分组监测：{len(groups)} 组</strong>（备用排序每 30 分钟更新）</p>"
                     f"<p>上轮综合测速耗时：{html.escape(str(report.get('duration_seconds', '旧报告暂无')))} 秒；定时测速只更新备用，不追快替换当前 DNS。</p>"
                     f"<p>实时监测：{monitor}。统计为尽力采样，TCP 成功不代表业务登录成功。</p>"
-                    "<table><thead><tr><th>分组（首个可测速域名）</th><th>本轮通过</th>"
-                    "<th>首选兜底 DNS</th><th>选用原因</th></tr></thead><tbody>"
-                    + "".join(group_rows) + "</tbody></table>")
+                    "<details><summary>分组监测与备用测速明细</summary><div style=\"overflow:auto\">"
+                    "<table><thead><tr><th>规则组</th><th>备用测速通过</th>"
+                    "<th>实际使用 DNS</th><th>状态与切换原因</th></tr></thead><tbody>"
+                    + "".join(group_rows) + "</tbody></table></div></details>")
         return overview
     overview = "<p>暂无分组测速结果；以下为逐域名结果。</p>"
     def metric(value):
