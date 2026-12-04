@@ -3,6 +3,7 @@ on: [push, pull_request, workflow_dispatch]
 jobs:
   linux:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y build-essential autoconf automake libev-dev libpcre2-dev libudns-dev libmaxminddb-dev dnsutils
@@ -59,6 +60,7 @@ jobs:
 
   debian-11-build:
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Compile with Debian 11 Autoconf 2.69

@@ -45,6 +45,14 @@ class DNS:
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
+    def setup(self):
+        # Do TLS handshakes in the per-request worker, not accept(): otherwise
+        # an interrupted synthetic probe can block the fixture's shutdown.
+        self.request.settimeout(5)
+        self.request = self.server.tls.wrap_socket(self.request, server_side=True)
+        self.request.settimeout(None)
+        super().setup()
+
     def do_GET(self):
         body = self.server.server_address[0].encode()
         self.send_response(200)
@@ -89,7 +97,7 @@ def main(binary):
             server = ThreadingHTTPServer((address, 443), Handler)
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
             context.load_cert_chain(cert, key)
-            server.socket = context.wrap_socket(server.socket, server_side=True)
+            server.tls = context
             threading.Thread(target=server.serve_forever, daemon=True).start()
             servers.append(server)
         primary = DNS("127.0.0.63", "127.0.0.10")
