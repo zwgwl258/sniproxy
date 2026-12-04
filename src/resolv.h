@@ -38,6 +38,9 @@ int resolv_add_client(struct ev_loop *, const char *, char **, char **, int);
 struct ResolvQuery *resolv_query_client(const char *, int,
         const struct sockaddr_storage *, void (*)(struct Address *, void *),
         void (*)(void *), void *);
+struct ResolvQuery *resolv_query_rule_client(const char *, int,
+        const struct sockaddr_storage *, const char *, void (*)(struct Address *, void *),
+        void (*)(void *), void *);
 int resolv_init(struct ev_loop *, char **, char **, int);
 struct ResolvQuery *resolv_query(const char *, int,
         void(*)(struct Address *, void *), void (*)(void *), void *);

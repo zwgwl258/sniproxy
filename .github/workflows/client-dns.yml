@@ -13,13 +13,19 @@ jobs:
           sudo ip addr add 81.2.69.160/32 dev lo
           sudo ip addr add 81.2.69.161/32 dev lo
           sudo SNIPROXY_TEST_BENCHMARK_SWITCH=1 SNIPROXY_COUNTRY_DB=/tmp/test-country.mmdb python3 tests/client_dns_integration.py ./src/sniproxy
-      - run: python3 tests/test_traffic.py && python3 tests/test_client_monitor.py && python3 tests/test_dns_benchmark.py && python3 tests/test_dns_health.py && sudo python3 tests/dns_benchmark_integration.py ./src/sniproxy && sudo python3 tests/dns_runtime_integration.py ./src/sniproxy
+      - run: python3 tests/test_group_dns.py && python3 tests/test_traffic.py && python3 tests/test_client_monitor.py && python3 tests/test_dns_benchmark.py && python3 tests/test_dns_health.py && sudo python3 tests/dns_benchmark_integration.py ./src/sniproxy && sudo python3 tests/dns_runtime_integration.py ./src/sniproxy && sudo python3 tests/group_dns_integration.py ./src/sniproxy
       - run: bash -n deploy/install.sh && python3 deploy/test_panel.py
       - name: Install and verify the systemd services
         run: |
           set -o pipefail
+          sudo install -d -m 0700 /etc/sniproxy-managed
+          sudo cp deploy/default.conf /etc/sniproxy-managed/sniproxy.conf
+          printf '%s\n' 'resolver {' '    client HK' '    nameserver 192.0.2.8' '    mode ipv4_only' '}' 'resolver {' '    client 198.51.100.0/24' '    nameserver 192.0.2.9' '    mode ipv4_only' '}' | sudo tee -a /etc/sniproxy-managed/sniproxy.conf >/dev/null
+          sudo cp /etc/sniproxy-managed/sniproxy.conf /tmp/legacy-dns-original
           sudo ADGUARD_PUBLIC_IP=8.8.4.4 PANEL_BIND=127.0.0.1 PANEL_HOST=127.0.0.1 bash deploy/install.sh |
             sed -E 's/^(Initial panel password: ).*/\1[redacted]/'
+          sudo cmp deploy/default.conf /etc/sniproxy-managed/sniproxy.conf
+          sudo bash -c 'cmp /tmp/legacy-dns-original /etc/sniproxy-managed/sniproxy.conf.before-rule-groups.*'
           sudo systemctl is-active sniproxy-managed.service sniproxy-panel.service sniproxy-adguard.service sniproxy-dns-health.service
           sleep 2
           sudo python3 -c 'import sys,subprocess; from pathlib import Path; sys.path.insert(0,"/usr/local/lib/sniproxy-managed"); from panel import read_traffic_snapshot; pid=int(subprocess.check_output(["systemctl","show","-p","MainPID","--value","sniproxy-managed.service"])); assert read_traffic_snapshot(Path("/run/sniproxy-traffic.native"),pid)["epoch"] > 0; print("Traffic snapshot works after privilege drop")'
@@ -46,7 +52,7 @@ jobs:
           grep -i 'AdGuard Home' /tmp/adguard-ui.html
           sudo curl -fsS --cacert "$cert" --user "admin:$password" "${base}control/status" | python3 -m json.tool
           test "$(sudo curl -sS --cacert "$cert" --user "admin:$password" -X POST -H 'Origin: https://evil.example' -o /dev/null -w '%{http_code}' "${base}control/status")" = 403
-          sudo mmdblookup --file /etc/sniproxy-managed/country.mmdb --ip 8.8.8.8 country iso_code
+          sudo test ! -e /etc/sniproxy-managed/country.mmdb
           password=$(sudo cat /etc/sniproxy-managed/panel-password)
           sudo curl --fail --silent --show-error --cacert /etc/sniproxy-managed/panel.crt \
             --user "admin:$password" https://127.0.0.1:9443/ | grep -q 'SNIProxy 管理'
@@ -77,6 +83,8 @@ jobs:
             python3 tests/test_dns_health.py
             python3 tests/test_client_monitor.py
             python3 tests/test_traffic.py
+            python3 tests/test_group_dns.py
             python3 tests/dns_benchmark_integration.py ./src/sniproxy
             python3 tests/dns_runtime_integration.py ./src/sniproxy
+            python3 tests/group_dns_integration.py ./src/sniproxy
           '

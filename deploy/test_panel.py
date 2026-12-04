@@ -108,40 +108,21 @@ with tempfile.TemporaryDirectory() as directory:
                 assert config.read_bytes().count(br".*nflximg\.net$ *") == 1
                 assert b"new[.]example[.]com$ *" in config.read_bytes()
                 dns = {"action": "client_dns", "nonce": panel.NONCE,
-                       "client": "192.0.2.3/24", "dns": "1.1.1.1"}
-                assert "请输入两字母国家/地区代码" in request(dns)[1]
-                dns.update(client="192.0.2.0/24", dns="1.1.1.1, 9.9.9.9")
-                assert "已保存并应用" in request(dns)[1]
-                assert b"client 192.0.2.0/24" in config.read_bytes()
-                assert b"nameserver 9.9.9.9" in config.read_bytes()
-                page = domain_response
-                assert '<select id="country-options"' in page
-                assert 'id="country-search"' in page
-                assert panel.COUNTRY_SCRIPT in page
-                assert '<option value="JP">JP · 日本 · Japan</option>' in page
-                dns.update(client="jp", dns="1.1.1.1")
-                assert "请先安装国家数据库" in request(dns)[1]
-                (root / "country.mmdb").touch()
-                assert "已保存并应用" in request(dns)[1]
-                assert b"client JP" in config.read_bytes()
-                current = config.read_text()
-                key = panel.rule_revision(current) + ":0"
-                edit = {"action": "edit_rule", "nonce": panel.NONCE,
-                        "rule": key, "value": "changed.example.com"}
-                assert "已保存并应用" in request(edit)[1]
-                assert b"changed[.]example[.]com$ *" in config.read_bytes()
-                assert "配置已变化" in request(edit)[1]
-                current = config.read_text()
-                rules = list(panel.managed_rules(current))
-                dns_index = next(i for i, rule in enumerate(rules) if rule[3] == "JP")
-                edit.update(rule=f"{panel.rule_revision(current)}:{dns_index}",
-                            value="JP", dns="8.8.8.8")
-                assert "已保存并应用" in request(edit)[1]
-                assert b"client JP\n    nameserver 8.8.8.8" in config.read_bytes()
-                edit.update(action="delete_rule",
-                            rule=f"{panel.rule_revision(config.read_text())}:{dns_index}")
-                assert "已保存并应用" in request(edit)[1]
-                assert b"client JP" not in config.read_bytes()
+                       "client": "JP", "dns": "1.1.1.1"}
+                assert request(dns, follow=False)[0] == 400
+                assert 'id="country-search"' not in domain_response
+                assert 'id="group-select"' in domain_response
+                assert panel.COUNTRY_SCRIPT in domain_response
+                current = config.read_text(encoding="utf-8")
+                group = panel.rule_groups(current)[0]
+                before_restarts = restart.call_count
+                settings = {"action": "group_dns", "nonce": panel.NONCE,
+                            "revision": panel.rule_revision(current), "group": group["id"], "dns": "1.1.1.1"}
+                assert "规则组 DNS 已保存" in request(settings)[1]
+                assert panel.group_primary(group, panel.load_group_dns()) == "1.1.1.1"
+                assert restart.call_count == before_restarts and config.read_text(encoding="utf-8") == current
+                settings["dns"] = ""
+                assert "规则组 DNS 已保存" in request(settings)[1] and panel.load_group_dns() == {}
                 original = config.read_text(encoding="utf-8")
                 original = original.replace("table {\n", "table {\n    ^custom$ 127.0.0.1\n")
                 config.write_text(original, encoding="utf-8")
@@ -154,9 +135,9 @@ with tempfile.TemporaryDirectory() as directory:
                 assert r".*nflximg\.net$ *" in updated
                 assert "added[.]example[.]org$ *" in updated
                 assert "changed[.]example[.]com$ *" not in updated
-                assert "^custom$ 127.0.0.1" in updated and "client 192.0.2.0/24" in updated
+                assert "^custom$ 127.0.0.1" in updated and "client 192.0.2.0/24" not in updated
                 assert 'data-kind="domain"' not in response
-                assert 'data-kind="dns"' in response
+                assert 'data-kind="dns"' not in response
                 assert "配置已变化" in request(save)[1]
                 save.update(revision=panel.rule_revision(updated), domain="bad domain")
                 assert "整批未保存" in request(save)[1] and config.read_text(encoding="utf-8") == updated
@@ -171,7 +152,7 @@ with tempfile.TemporaryDirectory() as directory:
                 assert len(rules) == 323 and rules[40] == special
                 assert panel.replace_domains(updated, panel.rule_revision(updated),
                                              "\n".join(map(panel.domain_name, rules))) == updated
-                assert "^custom$ 127.0.0.1" in updated and "client 192.0.2.0/24" in updated
+                assert "^custom$ 127.0.0.1" in updated and "client 192.0.2.0/24" not in updated
 
                 link = {"action": "adguard_url", "nonce": panel.NONCE,
                         "url": "https://dns.example.com:8443/"}

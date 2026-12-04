@@ -87,6 +87,12 @@ resolv_query(const char *hostname, int mode,
     return resolv_query_client(hostname, mode, NULL, cb, free_cb, data);
 }
 
+struct ResolvQuery *
+resolv_query_client(const char *hostname, int mode, const struct sockaddr_storage *peer,
+        void (*cb)(struct Address *, void *), void (*free_cb)(void *), void *data) {
+    return resolv_query_rule_client(hostname, mode, peer, NULL, cb, free_cb, data);
+}
+
 #if !defined(HAVE_LIBUDNS) || !defined(HAVE_LIBMAXMINDDB)
 int
 resolv_open_country_db(const char *path) {
@@ -133,10 +139,12 @@ resolv_shutdown(struct ev_loop *loop) {
 }
 
 struct ResolvQuery *
-resolv_query_client(const char *hostname, int mode, const struct sockaddr_storage *peer,
+resolv_query_rule_client(const char *hostname, int mode, const struct sockaddr_storage *peer,
+        const char *rule,
         void (*client_cb)(struct Address *, void *),
         void (*client_free_cb)(void *), void *client_cb_data) {
     (void)hostname;
+    (void)rule;
     (void)peer;
     (void)mode;
     (void)client_cb;
@@ -191,6 +199,7 @@ struct Resolver {
 static struct Resolver default_resolver;
 static struct Resolver *client_resolvers;
 static struct Resolver *fallback_resolver;
+static struct DnsProbe *group_probes;
 #ifdef HAVE_LIBMAXMINDDB
 static MMDB_s country_db;
 static int country_db_open;
@@ -399,16 +408,65 @@ struct BenchmarkRoute {
     char strict;
     char domain[254];
     char server[INET6_ADDRSTRLEN];
+    char *pattern;
 };
 
+static char *
+decode_pattern(const char *hex) {
+    size_t length = strlen(hex);
+    if (!length || length % 2)
+        return NULL;
+    char *pattern = malloc(length / 2 + 1);
+    if (!pattern)
+        return NULL;
+    for (size_t i = 0; i < length; i += 2) {
+        const char *digits = "0123456789abcdef";
+        const char *a = strchr(digits, hex[i]), *b = strchr(digits, hex[i + 1]);
+        if (!a || !b || (a == digits && b == digits)) {
+            free(pattern);
+            return NULL;
+        }
+        pattern[i / 2] = (char)((a - digits) * 16 + (b - digits));
+    }
+    pattern[length / 2] = 0;
+    return pattern;
+}
+
 static const struct DnsProbe *
-benchmark_preference(const char *hostname, int *strict) {
+group_endpoint(const char *server) {
+    for (struct DnsProbe *p = group_probes; p; p = p->next)
+        if (!strcmp(p->server, server))
+            return p;
+    unsigned char address[16];
+    if (inet_pton(AF_INET, server, address) != 1 && inet_pton(AF_INET6, server, address) != 1)
+        return NULL;
+    struct DnsProbe *p = calloc(1, sizeof(*p));
+    if (!p)
+        return NULL;
+    p->endpoint.ctx = dns_new(NULL);
+    if (!p->endpoint.ctx) {
+        free(p);
+        return NULL;
+    }
+    snprintf(p->server, sizeof(p->server), "%s", server);
+    char *servers[] = {p->server, NULL};
+    open_resolver(&p->endpoint, default_resolver.loop, servers, NULL, default_resolver.mode, 1);
+    /* Contexts live until shutdown so in-flight queries survive hot changes. */
+    p->next = group_probes;
+    group_probes = p;
+    return p;
+}
+
+static const struct DnsProbe *
+benchmark_preference(const char *hostname, const char *pattern, int *strict) {
     static time_t checked;
     static struct BenchmarkRoute *routes;
     static size_t count;
     time_t now = time(NULL);
     if (now != checked) {
         checked = now;
+        for (size_t i = 0; i < count; i++)
+            free(routes[i].pattern);
         count = 0;
         free(routes);
         routes = NULL;
@@ -418,24 +476,42 @@ benchmark_preference(const char *hostname, int *strict) {
         FILE *report = fopen(paths[file], "r");
         if (report != NULL) {
             struct stat info;
-            char line[sizeof(struct BenchmarkRoute) + 4];
+            char *line = NULL;
+            size_t line_size = 0;
             if (fstat(fileno(report), &info) == 0 && info.st_mtime <= now &&
                     (file == 0 || now - info.st_mtime <= 4500)) {
-                while (fgets(line, sizeof(line), report) != NULL && line[0] != '\n') {
+                while (getline(&line, &line_size, report) > 0 && line[0] != '\n') {
                     struct BenchmarkRoute route = {0};
-                    if (sscanf(line, "%253s %45s %c", route.domain, route.server, &route.strict) < 2)
+                    char *save, *token = strtok_r(line, " \t\r\n", &save);
+                    char *server = strtok_r(NULL, " \t\r\n", &save);
+                    char *flag = strtok_r(NULL, " \t\r\n", &save);
+                    if (!token || !server || strlen(server) >= sizeof(route.server))
                         break;
+                    strcpy(route.server, server);
+                    route.strict = flag ? flag[0] : 0;
+                    if (token[0] == '@') {
+                        route.pattern = decode_pattern(token + 1);
+                        if (!route.pattern)
+                            continue;
+                    } else {
+                        if (strlen(token) >= sizeof(route.domain))
+                            continue;
+                        strcpy(route.domain, token);
+                    }
                     if (count == capacity) {
                         size_t next = capacity ? capacity * 2 : 32;
                         struct BenchmarkRoute *grown = realloc(routes, next * sizeof(*routes));
-                        if (grown == NULL)
+                        if (grown == NULL) {
+                            free(route.pattern);
                             break;
+                        }
                         routes = grown;
                         capacity = next;
                     }
                     routes[count++] = route;
                 }
             }
+            free(line);
             fclose(report);
         }
         }
@@ -446,6 +522,13 @@ benchmark_preference(const char *hostname, int *strict) {
     const struct BenchmarkRoute *match = NULL;
     size_t matched = 0;
     for (size_t i = 0; i < count; i++) {
+        if (routes[i].pattern) {
+            if (pattern && strcmp(pattern, routes[i].pattern) == 0) {
+                *strict = 1;
+                return group_endpoint(routes[i].server);
+            }
+            continue;
+        }
         size_t n = strlen(routes[i].domain);
         if (n <= matched || n > len ||
                 (n != len && (routes[i].strict != '!' || hostname[len - n - 1] != '.')) ||
@@ -454,7 +537,7 @@ benchmark_preference(const char *hostname, int *strict) {
         match = &routes[i];
         matched = n;
     }
-    if (match != NULL)
+    if (match != NULL && fallback_resolver != NULL)
         for (const struct DnsProbe *p = fallback_resolver->probes; p != NULL; p = p->next)
             if (strcmp(p->server, match->server) == 0) {
                 *strict = match->strict == '!';
@@ -464,10 +547,10 @@ benchmark_preference(const char *hostname, int *strict) {
 }
 
 static const struct DnsProbe *
-preferred_fallback(const char *hostname, int *strict) {
-    if (fallback_resolver == NULL)
-        return NULL;
-    const struct DnsProbe *best = benchmark_preference(hostname, strict);
+preferred_fallback(const char *hostname, const char *pattern, int *strict) {
+    const struct DnsProbe *best = benchmark_preference(hostname, pattern, strict);
+    if (best != NULL || fallback_resolver == NULL)
+        return best;
     if (best == NULL)
         best = best_fallback_probe();
     return best != NULL ? best : fallback_resolver->probes;
@@ -516,6 +599,13 @@ close_resolver(struct Resolver *resolver, struct ev_loop *loop) {
 
 void
 resolv_shutdown(struct ev_loop *loop) {
+    while (group_probes) {
+        struct DnsProbe *p = group_probes;
+        group_probes = p->next;
+        close_resolver(&p->endpoint, loop);
+        dns_free(p->endpoint.ctx);
+        free(p);
+    }
     while (client_resolvers != NULL) {
         struct Resolver *resolver = client_resolvers;
         client_resolvers = resolver->next;
@@ -545,6 +635,8 @@ resolv_shutdown(struct ev_loop *loop) {
 static struct Resolver *
 select_resolver(const struct sockaddr_storage *peer) {
     struct Resolver *best = &default_resolver;
+    if (getenv("SNIPROXY_RULE_GROUPS"))
+        return best;
     if (peer == NULL)
         return best;
     int family = peer->ss_family;
@@ -577,7 +669,8 @@ select_resolver(const struct sockaddr_storage *peer) {
 }
 
 struct ResolvQuery *
-resolv_query_client(const char *hostname, int mode, const struct sockaddr_storage *peer,
+resolv_query_rule_client(const char *hostname, int mode, const struct sockaddr_storage *peer,
+        const char *rule,
         void (*client_cb)(struct Address *, void *),
         void (*client_free_cb)(void *), void *client_cb_data) {
     struct Resolver *resolver = select_resolver(peer);
@@ -585,8 +678,9 @@ resolv_query_client(const char *hostname, int mode, const struct sockaddr_storag
             (resolver == &default_resolver || resolver_unhealthy(resolver)))
         resolver = fallback_resolver;
     int strict = 0;
-    const struct DnsProbe *preferred = preferred_fallback(hostname, &strict);
-    struct dns_ctx *ctx = resolver == fallback_resolver && preferred != NULL
+    const struct DnsProbe *preferred = preferred_fallback(hostname, rule, &strict);
+    int routed = preferred != NULL && (strict || resolver == fallback_resolver);
+    struct dns_ctx *ctx = routed
         ? preferred->endpoint.ctx : resolver->ctx;
 
     /*
@@ -599,14 +693,14 @@ resolv_query_client(const char *hostname, int mode, const struct sockaddr_storag
     }
     cb_data->ctx = ctx;
     cb_data->fallback_first = preferred;
-    cb_data->fallback_preferred_pending = resolver != fallback_resolver;
+    cb_data->fallback_preferred_pending = !routed;
     cb_data->fallback_next = preferred == NULL ? NULL :
         resolver != fallback_resolver ? preferred : fallback_resolver->probes;
     if (resolver == fallback_resolver && cb_data->fallback_next == preferred && preferred != NULL)
         cb_data->fallback_next = preferred->next;
     cb_data->strict_fallback = strict;
     if (strict)
-        cb_data->fallback_next = resolver == fallback_resolver ? preferred : NULL;
+        cb_data->fallback_next = routed ? preferred : NULL;
     cb_data->fallback_hostname = cb_data->fallback_next != NULL ? strdup(hostname) : NULL;
     cb_data->client_cb = client_cb;
     cb_data->client_free_cb = client_free_cb;
@@ -678,6 +772,10 @@ retry_fallback(struct ResolvQuery *query) {
  * country/CIDR-specific resolvers must not trigger global group failover. */
 const char *
 resolv_query_fallback_server(const struct ResolvQuery *query) {
+    if (query != NULL)
+        for (const struct DnsProbe *p = group_probes; p; p = p->next)
+            if (query->ctx == p->endpoint.ctx)
+                return p->server;
     if (query != NULL && fallback_resolver != NULL)
         for (const struct DnsProbe *p = fallback_resolver->probes; p; p = p->next)
             if (query->ctx == p->endpoint.ctx)

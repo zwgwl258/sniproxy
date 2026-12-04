@@ -60,6 +60,7 @@ struct Connection {
     int use_proxy_header;
     struct TrafficCounter *traffic;
     char health_dns[46];
+    char health_rule[17];
     int health_pending;
     int health_connected;
     int health_client_failed;

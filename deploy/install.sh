@@ -27,30 +27,6 @@ make -j"$(nproc)"
 make -C tests config_test
 
 install -d -m 0700 "$state"
-if [[ ! -s $state/country.mmdb ]]; then
-    db_tmp=$(mktemp -d "$state/.country.XXXXXX")
-    trap 'rm -rf -- "$db_tmp"' EXIT
-    month=$(date -u +%Y-%m-01)
-    for offset in 0 1 2; do
-        release=$(date -u -d "$month -$offset months" +%Y-%m)
-        url="https://download.db-ip.com/free/dbip-country-lite-$release.mmdb.gz"
-        if curl -fLsS --proto '=https' --connect-timeout 10 --max-time 90 \
-                --max-filesize 25000000 "$url" -o "$db_tmp/country.mmdb.gz" &&
-           gzip -dc "$db_tmp/country.mmdb.gz" > "$db_tmp/country.mmdb" &&
-           mmdblookup --file "$db_tmp/country.mmdb" --ip 8.8.8.8 country iso_code |
-                grep -E '"[A-Z]{2}"' >/dev/null; then
-            mv -f -- "$db_tmp/country.mmdb" "$state/country.mmdb"
-            printf 'Installed IP Geolocation by DB-IP (%s).\n' "$release"
-            break
-        fi
-    done
-    if [[ ! -s $state/country.mmdb ]]; then
-        echo "Could not download a valid DB-IP country database; services were not changed. Retry when download.db-ip.com is reachable." >&2
-        exit 1
-    fi
-    rm -rf -- "$db_tmp"
-    trap - EXIT
-fi
 install -d -m 0755 "$lib"
 install -m 0755 src/sniproxy "$lib/sniproxy"
 install -m 0755 tests/config_test "$lib/config-test"
@@ -58,6 +34,20 @@ install -m 0644 deploy/panel.py deploy/dns-benchmark.py deploy/dns-health.py "$l
 if [[ ! -f $state/sniproxy.conf ]]; then
     install -m 0600 "${SNIPROXY_CONFIG:-deploy/default.conf}" "$state/sniproxy.conf"
 fi
+python3 - "$state/sniproxy.conf" <<'PYTHON'
+from pathlib import Path
+import sys, time
+sys.path.insert(0, "deploy")
+from panel import remove_legacy_client_dns, atomic_write
+path = Path(sys.argv[1])
+original = path.read_bytes()
+updated = remove_legacy_client_dns(original.decode("utf-8")).encode("utf-8")
+if updated != original:
+    backup = path.with_name(path.name + ".before-rule-groups." + str(time.time_ns()))
+    atomic_write(backup, original, mode=0o600)
+    atomic_write(path, updated, mode=0o600)
+    print("Legacy client DNS rules backed up and disabled:", backup)
+PYTHON
 new_password=0
 if [[ ! -s $state/panel-password ]]; then
     openssl rand -hex 24 > "$state/panel-password"

@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 import time
 
-from panel import CONFIG, atomic_write, domain_blocks, domain_name, managed_rules
+from panel import CONFIG, atomic_write, domain_blocks, domain_name, managed_rules, rule_groups
 
 REPORT = Path("/run/sniproxy-dns-benchmark")
 BINARY = "/usr/local/lib/sniproxy-managed/sniproxy"
@@ -174,7 +174,6 @@ def main():
                 prior["rounds"] = []
     by_domain = {}
     groups = {}
-    strict = set()
     if domains and servers:
         jobs = servers
         latest = {domain: {} for domain in domains}
@@ -228,37 +227,19 @@ def main():
                 for domain in members:
                     by_domain[domain]["preferred"] = preferred
                     by_domain[domain]["group"] = members[0]
-                    strict.add(domain)
     if CONFIG.read_text(encoding="utf-8") != config:
         return
-    # Runtime failover owns the active route. A long-running benchmark must
-    # not undo a switch that happened while it was measuring candidates.
-    try:
-        runtime = json.loads(Path("/run/sniproxy-dns-runtime").read_text().rsplit("\n", 1)[1])
-    except (OSError, ValueError, IndexError):
-        runtime = {}
-    if time.time() - runtime.get("time", 0) <= 45:
-        for key, data in runtime.get("groups", {}).items():
-            if key in groups and data.get("preferred") in servers:
-                group = groups[key]
-                preferred = data["preferred"]
-                group["preferred"] = preferred
-                group["reason"] = "稳定优先：沿用实时监测当前 DNS"
-                sample = group["rounds"][-1]
-                group["coverage"] = sum(ms is not None for ms in sample[preferred]["proxy"])
-                group["standby"] = standby_order(summarize(group["rounds"], servers), sample, preferred)
-                group["diagnostics"] = dict(
-                    dns_failed=sum(ms is None for ms in sample[preferred]["dns"]),
-                    transport_failed=sum(latest[d][preferred]["status"][0] == 0 and
-                                         latest[d][preferred]["dns"][0] is not None for d in key.split(",")),
-                    http_failed=sum(latest[d][preferred]["status"][0] >= 400 for d in key.split(",")))
-                for domain in key.split(","):
-                    by_domain[domain]["preferred"] = data["preferred"]
+    for group in rule_groups(config):
+        item = groups.setdefault(group["key"], dict(preferred=servers[0] if servers else "",
+                                                   standby=list(servers), rounds=[], coverage=0,
+                                                   reason="等待实际域名样本"))
+        item.update(patterns=group["patterns"], members=group["members"], label=group["label"])
     report = dict(domains=domains, servers=servers, by_domain=by_domain, groups=groups,
                   time=time.time(), duration_seconds=round(time.monotonic() - started, 1))
-    routes = "".join(f"{domain} {data['preferred']}{' !' if domain in strict else ''}\n" for domain, data in by_domain.items()
-                     if data["preferred"])
-    atomic_write(REPORT, (routes + "\n" + json.dumps(report)).encode("utf-8"), mode=0o644)
+    # Measurements are advisory only. Only dns-health publishes live routes;
+    # a 30-minute benchmark must never override a manually assigned primary.
+    atomic_write(REPORT, ("\n" + json.dumps(report)).encode("utf-8"), mode=0o644)
+
 
 
 if __name__ == "__main__":

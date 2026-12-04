@@ -212,12 +212,13 @@ emit_health_event(struct Connection *con, const char *event) {
         return;
     strcpy(addr.sun_path, path);
     char server[INET6_ADDRSTRLEN + 8], message[512];
-    int n = snprintf(message, sizeof(message), "%s %s %s %.*s %.3f",
+    int n = snprintf(message, sizeof(message), "%s %s %s %.*s %.3f %s",
             event, con->health_dns,
             con->server.addr.ss_family == AF_INET || con->server.addr.ss_family == AF_INET6
                 ? display_sockaddr(&con->server.addr, server, sizeof(server)) : "-",
             (int)con->hostname_len, con->hostname,
-            (ev_time() - con->health_started) * 1000);
+            (ev_time() - con->health_started) * 1000,
+            con->health_rule[0] ? con->health_rule : "-");
     if (n > 0 && (size_t)n < sizeof(message))
         (void)sendto(fd, message, (size_t)n, MSG_DONTWAIT | MSG_NOSIGNAL,
                 (struct sockaddr *)&addr, sizeof(addr));
@@ -698,6 +699,12 @@ resolve_server_address(struct Connection *con, struct ev_loop *loop) {
     struct LookupResult result =
         listener_lookup_server_address(con->listener, con->hostname, con->hostname_len);
     con->traffic = traffic_counter(result.pattern, result.table_name);
+    if (result.pattern && !result.table_name) {
+        uint64_t identity = UINT64_C(14695981039346656037);
+        for (const unsigned char *p = (const unsigned char *)result.pattern; *p; p++)
+            identity = (identity ^ *p) * UINT64_C(1099511628211);
+        snprintf(con->health_rule, sizeof(con->health_rule), "%016llx", (unsigned long long)identity);
+    }
 
     if (result.address == NULL) {
         abort_connection(con);
@@ -753,8 +760,8 @@ resolve_server_address(struct Connection *con, struct ev_loop *loop) {
             }
         }
 
-        con->query_handle = resolv_query_client(address_hostname(result.address),
-                resolv_mode, &con->client.addr, resolv_cb,
+        con->query_handle = resolv_query_rule_client(address_hostname(result.address),
+                resolv_mode, &con->client.addr, result.table_name ? NULL : result.pattern, resolv_cb,
                 (void (*)(void *))free_resolv_cb_data, cb_data);
 
         if (con->query_handle == NULL) {

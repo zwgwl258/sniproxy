@@ -119,7 +119,7 @@ main(int argc, char **argv) {
     init_listeners(&config->listeners, &config->tables, EV_DEFAULT);
 
     for (struct ResolverConfig *r = config->client_resolvers; r != NULL; r = r->next) {
-        if (resolv_is_country(r->client)) {
+        if (resolv_is_country(r->client) && !getenv("SNIPROXY_RULE_GROUPS")) {
             const char *path = getenv("SNIPROXY_COUNTRY_DB");
             if (resolv_open_country_db(path ? path : "/etc/sniproxy-managed/country.mmdb") < 0)
                 fatal("Country DNS routing requires a readable country MMDB");
@@ -143,9 +143,12 @@ main(int argc, char **argv) {
     resolv_init(EV_DEFAULT, config->resolver.nameservers,
             config->resolver.search, config->resolver.mode);
 
-    for (struct ResolverConfig *r = config->client_resolvers; r != NULL; r = r->next)
+    for (struct ResolverConfig *r = config->client_resolvers; r != NULL; r = r->next) {
+        if (getenv("SNIPROXY_RULE_GROUPS") && strcmp(r->client, "fallback") != 0)
+            continue;
         if (resolv_add_client(EV_DEFAULT, r->client, r->nameservers, r->search, r->mode) < 0)
             fatal("Failed to initialize client resolver for %s (DNS support required)", r->client);
+    }
 
     init_connections();
 

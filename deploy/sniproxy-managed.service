@@ -6,6 +6,7 @@ After=network.target
 Type=exec
 Environment=SNIPROXY_HEALTH_SOCKET=/run/sniproxy-dns-health/events.sock
 Environment=SNIPROXY_TRAFFIC_FILE=/run/sniproxy-traffic.native
+Environment=SNIPROXY_RULE_GROUPS=1
 ExecStart=/usr/local/lib/sniproxy-managed/sniproxy -f -c /etc/sniproxy-managed/sniproxy.conf
 
 [Install]

@@ -282,66 +282,12 @@ COUNTRY_OPTIONS = "".join(
 )
 
 
-COUNTRY_SCRIPT = """const picker = document.getElementById("country-picker");
-const search = document.getElementById("country-search");
-const results = document.getElementById("country-options");
-const source = document.getElementById("client");
-const countries = Array.from(results.options);
-search.addEventListener("input", () => {
-    const query = search.value.trim().toLowerCase();
-    results.replaceChildren(...countries.filter(option =>
-        option.textContent.toLowerCase().includes(query)));
-    results.selectedIndex = -1;
-});
-results.addEventListener("change", () => {
-    if (!results.value) return;
-    source.value = results.value;
-    picker.open = false;
-    document.getElementById("dns").focus();
-});
-picker.addEventListener("toggle", () => {
-    if (!picker.open) return;
-    search.value = "";
-    results.replaceChildren(...countries);
-    results.selectedIndex = -1;
-    search.focus();
-});
-const ruleSearch = document.getElementById("rule-search");
-const ruleRows = Array.from(document.querySelectorAll(".rule-row"));
-const previous = document.getElementById("rule-previous");
-const next = document.getElementById("rule-next");
-const pageSize = 10;
-let page = 0;
-
-function renderRules() {
-    const query = ruleSearch.value.trim().toLowerCase();
-    const matches = ruleRows.filter(row =>
-        Array.from(row.querySelectorAll("input:not([type=hidden])")).some(input => {
-            const value = input.value.toLowerCase();
-            return value.includes(query) ||
-                value.replaceAll(String.fromCharCode(92) + ".", ".").replaceAll("[.]", ".").includes(query);
-        }));
-    const pages = Math.max(1, Math.ceil(matches.length / pageSize));
-    page = Math.max(0, Math.min(page, pages - 1));
-    const visible = new Set(matches.slice(page * pageSize, (page + 1) * pageSize));
-    for (const row of ruleRows) row.hidden = !visible.has(row);
-    previous.disabled = page === 0;
-    next.disabled = page >= pages - 1;
-    document.getElementById("rule-count").textContent = matches.length
-        ? `第 ${page + 1} / ${pages} 页 · ${matches.length} 条匹配`
-        : "没有匹配规则";
-}
-
-ruleSearch.addEventListener("input", () => { page = 0; renderRules(); });
-previous.addEventListener("click", () => { page--; renderRules(); });
-next.addEventListener("click", () => { page++; renderRules(); });
-renderRules();
-for (const row of ruleRows) {
-    row.addEventListener("submit", event => {
-        if (event.submitter?.value === "delete_rule" && !window.confirm("确定删除这条规则？")) {
-            event.preventDefault();
-        }
-    });
+COUNTRY_SCRIPT = """const groupSelect = document.getElementById("group-select");
+const groupDns = document.getElementById("group-dns");
+if (groupSelect && groupDns) {
+    const loadGroup = () => { groupDns.value = groupSelect.selectedOptions[0]?.dataset.dns || ""; };
+    groupSelect.addEventListener("change", loadGroup);
+    loadGroup();
 }"""
 COUNTRY_SCRIPT += """
 const trafficPanel = document.getElementById("group-traffic-panel");
@@ -514,6 +460,116 @@ def native_pattern(rule):
         elif char != '"':
             result.append(char)
     return "".join(result)
+
+
+def rule_token(pattern):
+    value = 14695981039346656037
+    for byte in pattern.encode("utf-8"):
+        value = ((value ^ byte) * 1099511628211) & ((1 << 64) - 1)
+    return f"{value:016x}"
+
+
+def rule_groups(config):
+    groups = []
+    for block in domain_blocks(config):
+        patterns = list(dict.fromkeys(native_pattern(rule) for rule in block))
+        members = list(dict.fromkeys(domain_name(rule).lower() for rule in block
+                                    if re.fullmatch(r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", domain_name(rule))))
+        identity = hashlib.sha256(patterns[0].encode()).hexdigest()
+        groups.append(dict(id=identity, key=",".join(members) or "rule:" + identity,
+                           label=domain_name(block[0]), patterns=patterns, members=members))
+    return groups
+
+
+def load_group_dns():
+    path = ROOT / "group-dns.json"
+    if not path.exists():
+        return {}
+    values = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(values, dict) or not all(isinstance(k, str) and isinstance(v, str)
+                                             for k, v in values.items()):
+        raise ValueError("规则组 DNS 设置格式无效，未覆盖原文件。")
+    return {pattern: str(ipaddress.ip_address(ip)) for pattern, ip in values.items()}
+
+
+def group_primary(group, settings):
+    values = {settings[p] for p in group["patterns"] if p in settings}
+    if len(values) > 1:
+        raise ValueError("该组包含不同的指定 DNS，请先统一 DNS，再合并域名分组。")
+    return next(iter(values), "")
+
+
+def remap_group_dns(config, settings):
+    # Store assignments per actual rule, so reordering/adding domains does not
+    # move a primary DNS to another group. Merging conflicting groups is rejected.
+    result = {}
+    for group in rule_groups(config):
+        primary = group_primary(group, settings)
+        if primary:
+            result.update({pattern: primary for pattern in group["patterns"]})
+    return result
+
+
+def save_group_dns(settings):
+    path = ROOT / "group-dns.json"
+    if path.exists():
+        atomic_write(ROOT / "group-dns.json.previous", path.read_bytes(), mode=0o600)
+    atomic_write(path, json.dumps(settings, ensure_ascii=False).encode(), mode=0o600)
+
+
+def set_group_dns(config, revision, identity, value):
+    if revision != rule_revision(config):
+        raise ValueError("域名配置已变化，请刷新后重新选择规则组。")
+    group = next((g for g in rule_groups(config) if g["id"] == identity), None)
+    if group is None:
+        raise ValueError("规则组不存在，请刷新。")
+    value = value.strip()
+    primary = str(ipaddress.ip_address(value)) if value else ""
+    settings = load_group_dns()
+    for pattern in group["patterns"]:
+        settings.pop(pattern, None)
+        if primary:
+            settings[pattern] = primary
+    save_group_dns(settings)
+
+
+def remove_legacy_client_dns(config):
+    pattern = r"(?m)^[ \t]*resolver[ \t]*\{[^\n]*\n[\s\S]*?^[ \t]*\}[ \t]*(?:#[^\n]*)?$\n?"
+    def keep(match):
+        client = re.search(r"(?m)^[ \t]*client[ \t]+([^\s#;]+)", match[0])
+        return "" if client and client[1] != "fallback" else match[0]
+    return re.sub(pattern, keep, config)
+
+
+def group_dns_forms(config):
+    settings = load_group_dns()
+    try:
+        live = json.loads(Path("/run/sniproxy-dns-runtime").read_text().rsplit("\n", 1)[1])
+    except (OSError, ValueError, IndexError):
+        live = {}
+    options, rows = [], []
+    for index, group in enumerate(rule_groups(config), 1):
+        primary = group_primary(group, settings)
+        current = live.get("groups", {}).get(group["key"], {})
+        fresh = 0 <= time.time() - live.get("time", 0) <= 45
+        selected = current.get("preferred", "") if fresh else ""
+        label = html.escape(f"{index}. {group['label']}")
+        options.append(f'<option value="{group["id"]}" data-dns="{html.escape(primary, quote=True)}">{label}</option>')
+        state = "等待监测" if not fresh else current.get("status", "等待应用")
+        if selected and current.get("primary") != primary:
+            state = "设置已更新，等待应用"
+        rows.append(f"<tr><td>{label}</td><td>{html.escape(primary) or '未指定，使用全局兜底'}</td>"
+                    f"<td>{html.escape(selected) or '等待应用／默认 DNS'}</td>"
+                    f"<td>{html.escape(state)}</td></tr>")
+    return (f'<form method="post" action="/"><input type="hidden" name="nonce" value="{NONCE}">'
+            f'<input type="hidden" name="revision" value="{rule_revision(config)}">'
+            '<label for="group-select">域名规则组</label><select id="group-select" name="group" required>'
+            + "".join(options) + '</select><label for="group-dns">指定 DNS IP（一个 IPv4 或 IPv6）</label>'
+            '<input id="group-dns" name="dns" placeholder="留空保存，取消该组指定 DNS">'
+            '<button name="action" value="group_dns">保存规则组 DNS</button></form>'
+            '<small>保存约 15 秒内热更新，不重启代理。指定 DNS 正常就保持；故障整组使用全局兜底，连续恢复复核后自动切回。</small>'
+            '<div style="overflow:auto"><table><thead><tr><th>规则组</th><th>指定 DNS</th><th>实际使用 DNS</th><th>状态</th></tr></thead>'
+            '<tbody>' + "".join(rows) + '</tbody></table></div>')
 
 
 def read_traffic_snapshot(path, pid):
@@ -728,6 +784,9 @@ def restart():
 
 
 def apply(data, rollback=False):
+    data = remove_legacy_client_dns(data.decode("utf-8")).encode()
+    previous_settings = load_group_dns()
+    settings = remap_group_dns(data.decode("utf-8"), previous_settings)
     with tempfile.NamedTemporaryFile(dir=ROOT) as candidate:
         candidate.write(data)
         candidate.flush()
@@ -738,6 +797,8 @@ def apply(data, rollback=False):
     was_active = active()
     atomic_write(CONFIG, data)
     try:
+        if settings != previous_settings:
+            save_group_dns(settings)
         if restart():
             if not rollback:
                 atomic_write(BACKUP, old)
@@ -745,6 +806,8 @@ def apply(data, rollback=False):
     except (OSError, subprocess.TimeoutExpired):
         pass
     atomic_write(CONFIG, old)
+    if settings != previous_settings:
+        save_group_dns(previous_settings)
     try:
         if was_active:
             if not restart():
@@ -1020,7 +1083,10 @@ class Panel(BaseHTTPRequestHandler):
         integrated = (ROOT / "adguard-integrated").is_file()
         adguard_link = "/adguard/" if integrated else adguard_url or "#adguard-url"
         current = CONFIG.read_text(encoding="utf-8", errors="replace")
-        rules = rule_forms(current)
+        try:
+            group_forms = group_dns_forms(current)
+        except (OSError, ValueError) as error:
+            group_forms = "<p>规则组设置读取失败：" + html.escape(str(error)) + "</p>"
         fallback_dns = html.escape(next((dns for kind, _, _, source, dns in
             reversed(list(managed_rules(current))) if kind == "dns" and source == "fallback"), "").replace(", ", "\n"), quote=True)
         domains = html.escape(domain_input if domain_input is not None else "\n\n".join(
@@ -1070,37 +1136,14 @@ button{{margin:.5rem .5rem .5rem 0;padding:.6rem}}pre{{white-space:pre-wrap}}
 <textarea id="saved-domains" name="domain" rows="12" spellcheck="false" placeholder=".*netflix&#92;.ca$ *&#10;.*netflix&#92;.com$ *">{domains}</textarea>
 <small>组与组之间留一个空白行。每行填写一个域名或一条以 * 为转发目标的原版 SNIProxy 正则规则。支持批量粘贴、修改、删除；其他转发目标不受影响。</small>
 <button name="action" value="save_domains">保存域名列表</button></form></section>
-<section><h2>客户端 DNS 分流</h2>
-<form method="post" action="/">
-<input type="hidden" name="nonce" value="{NONCE}">
-<label for="client">客户端来源国家／地区、IP 或网段</label>
-<input id="client" name="client" autocomplete="off" placeholder="JP，或输入 IP / 网段" required>
-<details id="country-picker"><summary>选择国家／地区</summary>
-<label for="country-search">搜索国家／地区</label>
-<input id="country-search" type="search" autocomplete="off" placeholder="日本 / Japan / JP">
-<select id="country-options" size="6" aria-label="国家／地区搜索结果"
-        style="display:block;width:100%;max-width:34rem;margin-top:.5rem">{COUNTRY_OPTIONS}</select>
-</details>
-<label for="dns">DNS 服务器 IP</label>
-<input id="dns" name="dns" placeholder="154.83.83.86, 149.28.158.78" required>
-<small>点击「选择国家／地区」，按中文名、英文名或两字母代码搜索后选择；也可直接输入 IP 或网段。按代理看到的 TCP 来源 IP 查询本地国家库。优先级：IP／网段 → 国家／地区 → 默认 DNS。 <a href="https://db-ip.com/" rel="noreferrer">IP Geolocation by DB-IP</a></small>
-<button name="action" value="client_dns">添加并应用</button></form>
-<div id="saved-rules"><h3>已添加客户端 DNS：修改或删除</h3>
-<label for="rule-search">搜索已添加的客户端 DNS</label>
-<div class="rule-toolbar">
-<input id="rule-search" type="search" placeholder="搜索客户端来源或 DNS 地址" autocomplete="off">
-</div>
-<nav class="rule-toolbar" aria-label="规则分页">
-<button id="rule-previous" type="button">上一页</button>
-<button id="rule-next" type="button">下一页</button>
-<span id="rule-count" aria-live="polite"></span>
-</nav>{rules}</div>
+<section><h2>规则组 DNS 设置</h2>
+{group_forms}
 <form method="post" action="/">
 <input type="hidden" name="nonce" value="{NONCE}">
 <div id="dns-health">{dns_benchmark_status()}{dns_health_status()}</div>
 <label for="fallback-dns">全局兜底 DNS</label>
 <textarea id="fallback-dns" name="dns" rows="6" spellcheck="false" placeholder="1.1.1.1&#10;8.8.8.8">{fallback_dns}</textarea>
-<small>未命中 IP／网段或国家规则时直接使用；客户端专用 DNS 未返回可用地址时也会尝试。每行一个 IP；清空后保存可关闭。</small>
+<small>规则组未指定 DNS 时直接使用；指定 DNS 确认故障时整组切入，恢复后自动切回指定 DNS。每行一个 IP；清空后保存可关闭。</small>
 <button name="action" value="fallback_dns">保存兜底 DNS</button></form></section>
 <details><summary>修改面板密码</summary>{password_form}</details>
 <details><summary>AdGuard Home 后台地址设置</summary>
@@ -1282,18 +1325,13 @@ button{{margin:.5rem .5rem .5rem 0;padding:.6rem}}pre{{white-space:pre-wrap}}
                 config = CONFIG.read_text(encoding="utf-8")
                 updated = replace_domains(config, form["revision"][0], form["domain"][0])
                 message = apply(updated.encode()) if updated != config else "域名列表没有变化。"
-            elif action in ("domain", "client_dns"):
+            elif action == "domain":
                 config = CONFIG.read_text(encoding="utf-8")
-                if action == "domain":
-                    updated = add_domain(config, form["domain"][0])
-                else:
-                    updated = add_client_dns(config, form["client"][0], form["dns"][0])
-                message = apply(updated.encode())
-            elif action in ("edit_rule", "delete_rule"):
-                config = CONFIG.read_text(encoding="utf-8")
-                updated = change_rule(config, form["rule"][0], action,
-                                      form.get("value", [""])[0], form.get("dns", [""])[0])
-                message = apply(updated.encode())
+                message = apply(add_domain(config, form["domain"][0]).encode())
+            elif action == "group_dns":
+                set_group_dns(CONFIG.read_text(encoding="utf-8"), form["revision"][0],
+                              form["group"][0], form.get("dns", [""])[0])
+                message = "规则组 DNS 已保存，约 15 秒内生效，不重启代理。"
             elif action == "rollback":
                 message = apply(BACKUP.read_bytes(), rollback=True) if BACKUP.exists() else "没有可恢复的配置。"
             elif action == "restart":
